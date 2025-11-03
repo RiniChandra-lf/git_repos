@@ -1,15 +1,10 @@
 import NextAuth from "next-auth";
 import CredentialsProvider from "next-auth/providers/credentials";
 import AzureADProvider from "next-auth/providers/azure-ad";
-import { PrismaAdapter } from "@auth/prisma-adapter";
-import { PrismaClient } from "@prisma/client";
-import bcrypt from "bcryptjs";
 import { z } from "zod";
-
-const prisma = new PrismaClient();
+import axios from "axios";
 
 const { handlers, auth, signIn, signOut } = NextAuth({
-  adapter: PrismaAdapter(prisma),
   session: { strategy: "jwt" },
   providers: [
     CredentialsProvider({
@@ -28,30 +23,56 @@ const { handlers, auth, signIn, signOut } = NextAuth({
             })
             .parse(credentials);
 
-          console.log("Looking up user with email:", email);
-          const user = await prisma.user.findUnique({ where: { email } });
-          console.log("User found:", user ? { email: user.email, name: user.name, hasPassword: !!user.password, storedHash: user.password } : null);
+          try {
+            // Call Vue 2 portal's login API
+            const vueResponse = await axios.post(
+              "https://dhi-api.staging.90d.io/api/v1/login",
+              { user: { email: 'vamsi@automatad.com', password: 'admin123' } },
+              { headers: { "Content-Type": "application/json" } }
+            );
 
-          if (!user?.password) {
-            console.log("No user or password found for email:", email);
-            throw new Error("User not found or no password set");
+            const vueUserData = vueResponse.data.data;
+            console.log("Vue portal login API response:", vueResponse.data);
+
+            // Call React portal's login API
+            const reactResponse = await axios.post(
+              "https://dev-geograph-api.localfactor.ai/auth/login",
+              { email: 'narendra@localfactor.ai', password: 'Narendra@4488' },
+              { headers: { "Content-Type": "application/json" } }
+            );
+
+            const reactUserData = reactResponse.data.data;
+            console.log("React portal login API response:", reactResponse.data);
+
+            if (vueUserData && vueUserData.email && vueUserData.token && reactUserData && reactUserData.token) {
+              return {
+                id: vueUserData.uid || reactUserData.email,
+                email: credentials.email,
+                name: credentials.email.split("@")[0],
+                role: vueUserData.roles?.[0] || "user",
+                userData: {
+                  vue: {
+                    abilities: vueUserData.abilities || [],
+                    email: vueUserData.email,
+                    roles: vueUserData.roles || ["user"],
+                    token: vueUserData.token,
+                    uid: vueUserData.uid,
+                  },
+                  react: {
+                    email: credentials.email,
+                    token: reactUserData.token,
+                    refreshToken: reactUserData.refreshToken,
+                    refreshExpiry: reactUserData.refreshExpiry,
+                  },
+                },
+              };
+            }
+            console.error("Invalid data from APIs:", { vueUserData, reactUserData });
+            return null;
+          } catch (error) {
+            console.error("Login API error:", error.response?.data || error.message);
+            return null;
           }
-
-          console.log("Comparing password for:", email, { inputPassword: password, storedHash: user.password });
-          const isValid = await bcrypt.compare(password, user.password);
-          console.log("Password valid:", isValid);
-
-          if (!isValid) {
-            console.log("Invalid password for:", email);
-            throw new Error("Invalid password");
-          }
-
-          return {
-            id: user.id,
-            email: user.email,
-            name: user.name,
-            role: user.role,
-          };
         } catch (error) {
           console.error("Authorize error:", error);
           return null;
@@ -62,7 +83,79 @@ const { handlers, auth, signIn, signOut } = NextAuth({
       clientId: process.env.AUTH_AZURE_AD_CLIENT_ID!,
       clientSecret: process.env.AUTH_AZURE_AD_CLIENT_SECRET!,
       tenantId: process.env.AUTH_AZURE_AD_TENANT_ID!,
-      authorization: { params: { scope: "openid email profile User.Read" } },
+      authorization: {
+        params: {
+          scope: "openid email profile User.Read",
+          prompt: "consent",
+          response_type: "code",
+          response_mode: "query",
+        },
+      },
+      checks: ["pkce"],
+      async profile(profile, tokens) {
+        try {
+          // Call Vue 2 portal's login API (fallback)
+          const vueResponse = await axios.post(
+            "https://dhi-api.staging.90d.io/api/v1/login",
+            { user: { email: 'vamsi@automatad.com', password: "admin123" } },
+            { headers: { "Content-Type": "application/json" } }
+          ).catch((error) => {
+            console.warn("Vue portal Microsoft SSO failed:", error.response?.data);
+            return { data: {} }; // Fallback empty response
+          });
+
+          const vueUserData = vueResponse.data.data || {};
+
+          // Call React portal's login API (try dedicated endpoint)
+          const reactEndpoint = "https://dev-geograph-api.localfactor.ai/auth/microsoft";
+          const reactResponse = await axios.post(
+            reactEndpoint,
+            { email: 'narendra@localfactor.ai', password: 'Narendra@4488'},
+            { headers: { "Content-Type": "application/json" } }
+          ).catch(async (error) => {
+            console.warn("React portal Microsoft SSO endpoint failed, falling back to /auth/login:", error.response?.data);
+            return axios.post(
+              "https://dev-geograph-api.localfactor.ai/auth/login",
+              { email: 'narendra@localfactor.ai', password: 'Narendra@4488' },
+              { headers: { "Content-Type": "application/json" } }
+            );
+          });
+
+          const reactUserData = reactResponse.data.data;
+          console.log("React portal Microsoft SSO login API response:", reactResponse.data);
+
+          if ((vueUserData.email && vueUserData.token) || (reactUserData && reactUserData.token)) {
+            return {
+              id: vueUserData.uid || profile.email,
+              email: profile.email,
+              name: profile.name || profile.email.split("@")[0],
+              role: vueUserData.roles?.[0] || "user",
+              userData: {
+                vue: vueUserData.email
+                  ? {
+                      abilities: vueUserData.abilities || [],
+                      email: vueUserData.email,
+                      roles: vueUserData.roles || ["user"],
+                      token: vueUserData.token,
+                      uid: vueUserData.uid,
+                    }
+                  : {},
+                react: {
+                  email: profile.email,
+                  token: reactUserData.token,
+                  refreshToken: reactUserData.refreshToken,
+                  refreshExpiry: reactUserData.refreshExpiry,
+                },
+              },
+            };
+          }
+          console.error("Invalid data from Microsoft SSO login:", { vueUserData, reactUserData });
+          return null;
+        } catch (error) {
+          console.error("Microsoft SSO login API error:", error.response?.data || error.message);
+          return null;
+        }
+      },
     }),
   ],
   pages: {
@@ -70,81 +163,36 @@ const { handlers, auth, signIn, signOut } = NextAuth({
     error: "/login",
   },
   callbacks: {
-    async signIn({ user, account, profile }) {
-      console.log("SignIn callback:", { user, account, profile });
-      // If an OAuth login (Azure AD), check if the user exists or create/link
-      if (account?.provider === "azure-ad") {
-        const existingUser = await prisma.user.findUnique({ where: { email: user.email } });
-        if (!existingUser) {
-          // Create new user if not exists
-          console.log("Creating new user for Azure AD:", user.email);
-        } else if (existingUser.id !== user.id) {
-          console.log("Existing user found, ensuring account linkage:", user.email);
-          const existingAccount = await prisma.account.findFirst({
-            where: { provider: "azure-ad", providerAccountId: account.providerAccountId },
-          });
-          if (!existingAccount) {
-            console.log("Linking Azure AD account to existing user:", user.email);
-            await prisma.account.create({
-              data: {
-                userId: existingUser.id,
-                provider: "azure-ad",
-                providerAccountId: account.providerAccountId,
-                access_token: account.access_token,
-                expires_at: account.expires_at,
-                refresh_token: account.refresh_token,
-                id_token: account.id_token,
-              },
-            });
-          }
-        }
-      }
-      return true;
-    },
-    async jwt({ token, user, account }) {
-      console.log("JWT callback:", { user, account });
-      if (user && account) {
+    async jwt({ token, user }) {
+      console.log("JWT callback:", { user });
+      if (user) {
         token.id = user.id;
         token.email = user.email;
         token.name = user.name;
-        token.role = user.role || "user";
+        token.role = user.role;
+        token.userData = user.userData; // Store dummy user object
       }
       return token;
     },
     async session({ session, token }) {
       console.log("Session callback:", { token });
       if (token) {
-        session.user.id = token.id as string;
-        session.user.email = token.email as string;
-        session.user.name = token.name as string;
-        session.user.role = token.role as string;
+        session.user.id = token.id;
+        session.user.email = token.email;
+        session.user.name = token.name;
+        session.user.role = token.role;
+        session.userData = token.userData; // Pass to session
       }
       return session;
     },
     async redirect({ url, baseUrl }) {
-      console.log("Redirect callback:", { url, baseUrl, isOAuthCallback: url.includes("/api/auth/callback") });
+      console.log("Redirect callback:", { url, baseUrl });
       if (url.includes("/api/auth/callback") || url.includes("/api/auth/signin") || url === baseUrl || url === `${baseUrl}/login`) {
-        console.log("Redirecting to /dashboard from:", url);
         return `${baseUrl}/dashboard`;
       }
-      if (url.startsWith("/")) {
-        console.log("Redirecting to relative:", `${baseUrl}${url}`);
-        return `${baseUrl}${url}`;
-      }
-      if (url.startsWith(baseUrl)) {
-        console.log("Redirecting to:", url);
-        return url;
-      }
-      console.log("Fallback redirect to /dashboard from:", url);
+      if (url.startsWith("/")) return `${baseUrl}${url}`;
+      if (url.startsWith(baseUrl)) return url;
       return `${baseUrl}/dashboard`;
-    },
-  },
-  events: {
-    async signIn({ user, account, isNewUser }) {
-      console.log("Event: signIn:", { user, account, isNewUser });
-    },
-    async signOut({ session }) {
-      console.log("Event: signOut:", { session });
     },
   },
 });
